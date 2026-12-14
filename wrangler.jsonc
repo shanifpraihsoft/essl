@@ -2,8 +2,10 @@
     "name": "essl",
     "main": "src/index.js",
     "compatibility_date": "2026-12-01",
+    "observability": {
+        "enabled": true
+    },
     "vars": {
-        "DEVICE_SN": "NFZ8263601008",
-        "API_URL": "https://yourbackend.onrender.com/api/attendance/punches"
+        "DEVICE_SN": "NFZ8263601008"
     }
 }
