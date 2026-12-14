@@ -1,0 +1,9 @@
+{
+    "name": "YOUR-WORKER-NAME",
+    "main": "src/index.js",
+    "compatibility_date": "2026-12-01",
+    "vars": {
+        "DEVICE_SN": "NFZ8263601008",
+        "API_URL": "https://yourbackend.onrender.com/api/attendance/punches"
+    }
+}
