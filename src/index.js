@@ -164,11 +164,11 @@ function parseUserInfo(raw) {
       const split = part.indexOf("=");
       if (split > 0) fields[part.slice(0, split).trim().toUpperCase()] = part.slice(split + 1).trim();
     }
-    const devicePin = fields.PIN || trimmed.match(/\bPIN=([^\s\t]+)/i)?.[1];
+    const devicePin = trimmed.match(/\bPIN=([^\s\t]+)/i)?.[1] || fields.PIN;
     if (!devicePin) continue;
     const nameMatch = trimmed.match(/\bName=(.*?)(?=\s+(?:Pri|Privilege|Passwd|Card|Grp|TZ|Verify)=|$)/i);
     const cardValue = fields.CARD || trimmed.match(/\bCard=([^\s\t]*)/i)?.[1] || "";
-    users.push({ device_pin: devicePin, name: fields.NAME || nameMatch?.[1]?.trim() || "", card_present: Boolean(cardValue), methods: [] });
+    users.push({ device_pin: devicePin, name: nameMatch?.[1]?.trim() || fields.NAME || "", card_present: Boolean(cardValue), methods: [] });
   }
   return users;
 }
@@ -325,6 +325,7 @@ function dashboardHtml() {
     let punchCursor = null;
     let punchComplete = false;
     let editingPin = null;
+    let refreshingPunches = false;
     const byId = id => document.getElementById(id);
     const safeDate = value => { const date = new Date(value); return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'}).format(date); };
     const cell = value => { const td = document.createElement('td'); td.textContent = value ?? ''; return td; };
@@ -339,11 +340,15 @@ function dashboardHtml() {
     }
     function renderPunches() {
       const query = byId('attendanceSearch').value.trim().toLowerCase();
-      const shown = allPunches.filter(p => !query || [p.emp_code,p.user_name,p.method,p.status].some(value => String(value || '').toLowerCase().includes(query)));
+      const nameMap = new Map(users.map(user => [user.device_pin, user.name]));
+      const shown = allPunches.filter(p => {
+        const userName = nameMap.get(p.emp_code) || p.user_name || '';
+        return !query || [p.emp_code,userName,p.method,p.status].some(value => String(value || '').toLowerCase().includes(query));
+      });
       const body = byId('punchRows'); body.replaceChildren();
       for (const punch of shown) {
         const tr = document.createElement('tr');
-        tr.append(cell(safeDate(punch.punched_at)), cell(punch.user_name || 'Name not added'), cell(punch.emp_code));
+        tr.append(cell(safeDate(punch.punched_at)), cell(nameMap.get(punch.emp_code) || punch.user_name || 'Name not added'), cell(punch.emp_code));
         const status = document.createElement('td'); const badge = document.createElement('span');
         const statusLabel = punch.status || (punch.state === 0 ? 'Entry' : punch.state === 1 ? 'Exit' : 'Other');
         const methodLabel = punch.method || (punch.verify === undefined ? 'Unknown' : 'Verification code ' + punch.verify);
@@ -354,7 +359,7 @@ function dashboardHtml() {
       byId('punchCount').textContent = allPunches.length;
       byId('entryCount').textContent = allPunches.filter(p => p.state === 0).length;
       byId('exitCount').textContent = allPunches.filter(p => p.state === 1).length;
-      byId('attendanceNote').textContent = allPunches.length + ' loaded; use “Load older punches” to fetch the rest.';
+      byId('attendanceNote').textContent = allPunches.length + ' loaded; new punches refresh automatically about every 30 seconds.';
       byId('loadMore').disabled = punchComplete;
       if (punchComplete) byId('loadMore').textContent = 'All punches loaded';
     }
@@ -364,10 +369,28 @@ function dashboardHtml() {
       try {
         const query = new URLSearchParams({ limit:'100' }); if (punchCursor) query.set('cursor', punchCursor);
         const data = await api('/api/attendance?' + query.toString());
-        allPunches.push(...data.records);
+        const known = new Set(allPunches.map(p => p.record_id || [p.emp_code, p.punched_at, p.state, p.verify].join('|')));
+        for (const punch of data.records) {
+          const id = punch.record_id || [punch.emp_code, punch.punched_at, punch.state, punch.verify].join('|');
+          if (!known.has(id)) { allPunches.push(punch); known.add(id); }
+        }
         punchCursor = data.cursor || null; punchComplete = data.complete;
         renderPunches(); showMessage('attendanceMessage', data.records.length ? 'Loaded ' + data.records.length + ' more.' : 'No more records.');
       } catch (error) { showMessage('attendanceMessage', error.message, true); button.disabled = false; }
+    }
+    async function refreshLatestPunches() {
+      if (refreshingPunches) return;
+      refreshingPunches = true;
+      try {
+        const data = await api('/api/attendance?limit=25');
+        const all = new Map(allPunches.map(p => [p.record_id || [p.emp_code, p.punched_at, p.state, p.verify].join('|'), p]));
+        for (const punch of data.records) all.set(punch.record_id || [punch.emp_code, punch.punched_at, punch.state, punch.verify].join('|'), punch);
+        allPunches.splice(0, allPunches.length, ...[...all.values()].sort((a,b) => b.punched_at.localeCompare(a.punched_at)));
+        renderPunches();
+        showMessage('attendanceMessage', 'Updated ' + new Date().toLocaleTimeString() + '.');
+      } catch (error) {
+        showMessage('attendanceMessage', error.message, true);
+      } finally { refreshingPunches = false; }
     }
     function renderUsers() {
       const query = byId('userSearch').value.trim().toLowerCase();
@@ -383,7 +406,7 @@ function dashboardHtml() {
       byId('userCount').textContent = users.length + ' user' + (users.length === 1 ? '' : 's');
     }
     async function loadUsers() {
-      try { const data = await api('/api/users'); users = data.users; renderUsers(); }
+      try { const data = await api('/api/users'); users = data.users; renderUsers(); renderPunches(); }
       catch (error) { byId('userCount').textContent = error.message; }
     }
     function beginEdit(user) {
@@ -418,7 +441,7 @@ function dashboardHtml() {
       } catch (error) { showMessage('userCount', error.message, true); }
     });
     byId('cancelEdit').addEventListener('click', resetForm);
-    byId('refresh').addEventListener('click', async () => { await Promise.all([loadPunches(true), loadUsers()]); });
+    byId('refresh').addEventListener('click', async () => { await Promise.all([refreshLatestPunches(), loadUsers()]); });
     byId('loadMore').addEventListener('click', () => loadPunches(false));
     byId('attendanceSearch').addEventListener('input', renderPunches);
     byId('userSearch').addEventListener('input', renderUsers);
@@ -428,6 +451,7 @@ function dashboardHtml() {
       byId('usersPage').classList.toggle('hide', button.dataset.tab !== 'users');
     }));
     Promise.all([loadPunches(true), loadUsers()]);
+    setInterval(refreshLatestPunches, 30000);
   </script>
 </body>
 </html>`;
@@ -492,12 +516,11 @@ async function handleAttendanceApi(url, env) {
   const limit = Math.max(1, Math.min(PAGE_SIZE, Number.parseInt(url.searchParams.get("limit") || "100", 10) || PAGE_SIZE));
   const cursor = url.searchParams.get("cursor") || undefined;
   const page = await env.ATTENDANCE.list({ prefix: "punch:", limit, ...(cursor ? { cursor } : {}) });
-  const records = (await Promise.all(page.keys.map(key => env.ATTENDANCE.get(key.name, "json")))).filter(Boolean);
-  const pins = [...new Set(records.map(record => record.emp_code))];
-  const userValues = await Promise.all(pins.map(pin => env.ATTENDANCE.get(userKey(pin), "json")));
-  const userMap = new Map(pins.map((pin, index) => [pin, userValues[index]]));
-  const enriched = records.map(record => ({ ...record, user_name: userMap.get(record.emp_code)?.name || "" }));
-  return json({ records: enriched, cursor: page.list_complete ? null : page.cursor, complete: page.list_complete });
+  const records = (await Promise.all(page.keys.map(async key => {
+    const record = await env.ATTENDANCE.get(key.name, "json");
+    return record ? { ...record, record_id: key.name } : null;
+  }))).filter(Boolean);
+  return json({ records, cursor: page.list_complete ? null : page.cursor, complete: page.list_complete });
 }
 
 export default {
@@ -551,6 +574,7 @@ export default {
       if (table !== "ATTLOG") return text("Not acknowledged; terminal data is being preserved.", 503);
 
       const punches = parsePunches(await request.text());
+      if (!punches.length) console.log("ATTLOG upload received but no valid attendance rows were parsed");
       try {
         for (let i = 0; i < punches.length; i += CHUNK) {
           for (const punch of punches.slice(i, i + CHUNK)) {
