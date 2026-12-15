@@ -1,12 +1,38 @@
-// Temporary eSSL ADMS receiver with a protected, 24-hour attendance view.
-// Bind a KV namespace as ATTENDANCE and set DASHBOARD_PASSWORD as a secret.
-// The request body is never written to logs. OPERLOG and other tables are not read.
+// eSSL ADMS test receiver and attendance dashboard.
+// ATTENDANCE stores the directory and punches. The Worker never sends a delete command.
+// ATTLOG uploads are saved locally but deliberately answered with HTTP 503 so the
+// terminal does not treat them as acknowledged and can retain/retry its own records.
 
 const IST = "+05:30";
-const RECORD_TTL_SECONDS = 24 * 60 * 60;
-const DASHBOARD_LIMIT = 200;
-const LIST_PAGE_SIZE = DASHBOARD_LIMIT;
-const CHUNK = 500;
+const PAGE_SIZE = 100;
+const USER_LIST_LIMIT = 10000;
+const CHUNK = 250;
+
+const STATUS_NAMES = {
+  0: "Entry",
+  1: "Exit",
+  2: "Break out",
+  3: "Break in",
+  4: "Overtime in",
+  5: "Overtime out",
+};
+
+const VERIFY_NAMES = {
+  0: "Password / PIN",
+  1: "Fingerprint",
+  2: "Card",
+  3: "Password / PIN",
+  4: "Card",
+  5: "Fingerprint + card",
+  6: "Fingerprint + password",
+  7: "Card + password",
+  8: "Card + fingerprint + password",
+  9: "Other",
+  15: "Face",
+  25: "Palm",
+};
+
+const USER_METHODS = ["PIN / password", "Fingerprint", "Card", "Face", "Other"];
 
 const text = (body, status = 200, headers = {}) => new Response(body, {
   status,
@@ -28,13 +54,72 @@ function unauthorized() {
   return text("Sign in required", 401, { "WWW-Authenticate": 'Basic realm="eSSL attendance", charset="UTF-8"' });
 }
 
+function sameOriginJson(request, url) {
+  return request.headers.get("Origin") === url.origin &&
+    (request.headers.get("Content-Type") || "").toLowerCase().startsWith("application/json");
+}
+
+function userKey(pin) {
+  return `user:${encodeURIComponent(pin)}`;
+}
+
 async function punchKey(sn, punch) {
-  const source = `${sn}\u0000${punch.emp_code}\u0000${punch.punched_at}\u0000${punch.state}`;
+  const source = `${sn}\u0000${punch.emp_code}\u0000${punch.punched_at}\u0000${punch.state}\u0000${punch.verify}`;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
   const hash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  const time = Date.parse(punch.punched_at);
-  // Reverse the timestamp so KV's lexical ordering puts the newest punch first.
-  return `punch:${String(9999999999999 - time).padStart(13, "0")}:${hash}`;
+  const timestamp = Date.parse(punch.punched_at);
+  // KV lists keys lexically; reversing time puts recent punches first.
+  return `punch:${String(9999999999999 - timestamp).padStart(13, "0")}:${hash}`;
+}
+
+function statusName(state) {
+  return Object.hasOwn(STATUS_NAMES, state) ? STATUS_NAMES[state] : `Other (${state ?? "unknown"})`;
+}
+
+function verifyName(verify) {
+  return Object.hasOwn(VERIFY_NAMES, verify) ? VERIFY_NAMES[verify] : `Other (${verify ?? "unknown"})`;
+}
+
+function parsePunches(raw) {
+  const punches = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [pin, rawTime, rawState, rawVerify, rawWorkCode] = line.trim().split("\t");
+    if (!pin || !rawTime) continue;
+    const punchedAt = rawTime.includes("T") ? rawTime : `${rawTime.replace(" ", "T")}${IST}`;
+    if (!Number.isFinite(Date.parse(punchedAt))) continue;
+    const state = rawState === undefined || rawState === "" ? null : Number(rawState);
+    const verify = rawVerify === undefined || rawVerify === "" ? null : Number(rawVerify);
+    punches.push({
+      emp_code: pin,
+      punched_at: punchedAt,
+      state: Number.isFinite(state) ? state : null,
+      status: statusName(Number.isFinite(state) ? state : null),
+      verify: Number.isFinite(verify) ? verify : null,
+      method: verifyName(Number.isFinite(verify) ? verify : null),
+      work_code: rawWorkCode || "",
+      received_at: new Date().toISOString(),
+    });
+  }
+  return punches;
+}
+
+async function listAllKeys(kv, prefix, max = 10000) {
+  const names = [];
+  let cursor;
+  do {
+    const page = await kv.list({ prefix, limit: 1000, ...(cursor ? { cursor } : {}) });
+    names.push(...page.keys.map((key) => key.name));
+    if (page.list_complete || !page.cursor || names.length >= max) break;
+    cursor = page.cursor;
+  } while (cursor);
+  return names.slice(0, max);
+}
+
+async function getUsers(kv) {
+  const names = await listAllKeys(kv, "user:", USER_LIST_LIMIT);
+  const users = (await Promise.all(names.map((name) => kv.get(name, "json")))).filter(Boolean);
+  return users.sort((a, b) => a.pin.localeCompare(b.pin, undefined, { numeric: true }));
 }
 
 function dashboardHtml() {
@@ -46,117 +131,264 @@ function dashboardHtml() {
   <title>eSSL Attendance</title>
   <style>
     :root { color-scheme: light; font-family: Inter, Segoe UI, system-ui, sans-serif; }
+    * { box-sizing: border-box; }
     body { margin: 0; background: #f4f6fa; color: #172033; }
-    main { max-width: 900px; margin: 40px auto; padding: 0 18px; }
-    header { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:20px; }
-    h1 { margin:0; font-size:26px; }
-    .sub { color:#667085; margin-top:6px; font-size:14px; }
-    .bar { display:flex; gap:10px; align-items:center; }
-    button { border:0; border-radius:9px; background:#1d4ed8; color:white; padding:10px 14px; font-weight:600; cursor:pointer; }
-    .cards { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:18px 0; }
-    .card,.tablewrap { background:white; border:1px solid #e5e9f0; border-radius:12px; box-shadow:0 2px 10px #1720330b; }
-    .card { padding:17px 19px; }
+    main { max-width: 1180px; margin: 32px auto; padding: 0 18px; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:22px; }
+    h1 { margin:0; font-size:27px; }
+    h2 { margin:0; font-size:20px; }
+    .sub,.muted { color:#667085; font-size:14px; }
+    .sub { margin-top:6px; }
+    .bar,.tabs,.filters,.actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    button { border:0; border-radius:8px; background:#1d4ed8; color:white; padding:10px 14px; font-weight:650; cursor:pointer; }
+    button.secondary { color:#344054; background:#eef2f7; }
+    button:disabled { opacity:.5; cursor:default; }
+    .tabs { border-bottom:1px solid #dce2ea; margin-bottom:18px; }
+    .tabs button { background:transparent; color:#475467; border-radius:8px 8px 0 0; }
+    .tabs button.active { color:#1746a2; background:#e9efff; }
+    .cards { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; margin:18px 0; }
+    .card,.panel,.tablewrap { background:white; border:1px solid #e5e9f0; border-radius:12px; box-shadow:0 2px 10px #1720330b; }
+    .card { padding:16px 19px; }
     .label { color:#667085; font-size:13px; }
-    .value { font-size:28px; font-weight:700; margin-top:5px; }
+    .value { font-size:27px; font-weight:700; margin-top:5px; }
+    .panel { padding:18px; margin:16px 0; }
+    .panelhead { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }
     .tablewrap { overflow:auto; }
-    table { border-collapse:collapse; width:100%; min-width:540px; }
-    th,td { text-align:left; padding:13px 16px; border-bottom:1px solid #edf0f5; }
+    table { border-collapse:collapse; width:100%; min-width:740px; }
+    th,td { text-align:left; padding:12px 14px; border-bottom:1px solid #edf0f5; vertical-align:middle; }
     th { color:#667085; font-size:12px; text-transform:uppercase; letter-spacing:.04em; background:#fafbfc; }
     tr:last-child td { border-bottom:0; }
     .pill { display:inline-block; border-radius:999px; padding:4px 9px; font-size:12px; font-weight:700; }
     .entry { color:#067647; background:#ecfdf3; }
     .exit { color:#175cd3; background:#eff8ff; }
-    .empty { padding:30px; text-align:center; color:#667085; }
-    footer { color:#667085; font-size:12px; margin-top:14px; }
-    @media(max-width:600px) { main{margin:24px auto}.cards{grid-template-columns:1fr}header{align-items:flex-start;flex-direction:column} }
+    .other { color:#6941c6; background:#f4f3ff; }
+    .empty { padding:28px; text-align:center; color:#667085; }
+    .notice { border:1px solid #fedf89; background:#fffaeb; color:#7a2e0e; padding:12px 14px; border-radius:9px; line-height:1.5; margin:14px 0; }
+    .ok { color:#067647; }
+    .error { color:#b42318; }
+    .formgrid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    label { display:block; color:#475467; font-size:13px; font-weight:600; }
+    input[type=text],input[type=search] { display:block; width:100%; margin-top:6px; padding:10px 11px; border:1px solid #cfd6e1; border-radius:8px; font:inherit; }
+    .methods { display:flex; gap:14px; flex-wrap:wrap; margin-top:8px; }
+    .methods label { display:flex; align-items:center; gap:6px; font-weight:500; }
+    .hide { display:none !important; }
+    footer { color:#667085; font-size:12px; margin-top:18px; line-height:1.5; }
+    @media(max-width:650px) { main{margin:20px auto}.cards{grid-template-columns:1fr 1fr}.formgrid{grid-template-columns:1fr}header{align-items:flex-start;flex-direction:column}.panelhead{align-items:flex-start;flex-direction:column} }
   </style>
 </head>
 <body>
   <main>
     <header>
-      <div><h1>eSSL Attendance</h1><div class="sub">Successful entry and exit punches received by the Worker</div></div>
-      <div class="bar"><button id="refresh">Refresh</button></div>
+      <div><h1>eSSL Attendance</h1><div class="sub">Test directory and complete punch list from this Worker</div></div>
+      <div class="bar"><button class="secondary" id="refresh">Refresh</button></div>
     </header>
-    <section class="cards">
-      <div class="card"><div class="label">Entries in recent records</div><div class="value" id="entries">—</div></div>
-      <div class="card"><div class="label">Exits in recent records</div><div class="value" id="exits">—</div></div>
+    <div class="notice"><strong>Device records are being preserved.</strong> The Worker saves punches to KV but does not acknowledge them to the terminal, issue delete commands, or enroll biometrics. The terminal may retry uploads; duplicate punches are stored once.</div>
+    <nav class="tabs"><button class="active" data-tab="attendance">Attendance</button><button data-tab="users">Users</button></nav>
+    <section id="attendancePage">
+      <div class="cards">
+        <div class="card"><div class="label">Loaded punches</div><div class="value" id="punchCount">0</div></div>
+        <div class="card"><div class="label">Entries</div><div class="value" id="entryCount">0</div></div>
+        <div class="card"><div class="label">Exits</div><div class="value" id="exitCount">0</div></div>
+      </div>
+      <section class="panel">
+        <div class="panelhead"><div><h2>Attendance records</h2><div class="muted" id="attendanceNote">Loading records…</div></div>
+          <div class="filters"><input type="search" id="attendanceSearch" placeholder="Filter loaded records by PIN or name"></div>
+        </div>
+        <div class="tablewrap"><table><thead><tr><th>Date and time</th><th>Employee</th><th>PIN</th><th>Event</th><th>Verified by</th></tr></thead><tbody id="punchRows"></tbody></table><div id="punchEmpty" class="empty hide">No punches stored yet.</div></div>
+        <div class="actions" style="margin-top:14px"><button id="loadMore" class="secondary">Load older punches</button><span id="attendanceMessage" class="muted"></span></div>
+      </section>
     </section>
-    <section class="tablewrap">
-      <table><thead><tr><th>Employee ID</th><th>Event</th><th>Time</th></tr></thead><tbody id="rows"></tbody></table>
-      <div id="empty" class="empty" hidden>No entry or exit punches received yet.</div>
+    <section id="usersPage" class="hide">
+      <section class="panel">
+        <div class="panelhead"><div><h2 id="formTitle">Add a user</h2><div class="muted">Add a name for a PIN so punches can show the employee name.</div></div></div>
+        <form id="userForm">
+          <div class="formgrid">
+            <label>Employee PIN / ID<input type="text" id="userPin" maxlength="64" required autocomplete="off"></label>
+            <label>Employee name<input type="text" id="userName" maxlength="120" required autocomplete="off"></label>
+          </div>
+          <div style="margin-top:14px"><label>Methods used on the device (directory note)</label><div class="methods">
+            <label><input type="checkbox" name="method" value="PIN / password"> PIN / password</label>
+            <label><input type="checkbox" name="method" value="Fingerprint"> Fingerprint</label>
+            <label><input type="checkbox" name="method" value="Card"> Card</label>
+            <label><input type="checkbox" name="method" value="Face"> Face</label>
+            <label><input type="checkbox" name="method" value="Other"> Other</label>
+          </div></div>
+          <div class="actions" style="margin-top:16px"><button type="submit" id="saveUser">Save user</button><button type="button" class="secondary hide" id="cancelEdit">Cancel edit</button><span id="userMessage" class="muted"></span></div>
+        </form>
+      </section>
+      <section class="panel">
+        <div class="panelhead"><div><h2>Users</h2><div class="muted" id="userCount">Loading users…</div></div><input type="search" id="userSearch" placeholder="Search by PIN or name" style="max-width:300px"></div>
+        <div class="tablewrap"><table><thead><tr><th>Employee PIN / ID</th><th>Name</th><th>Directory methods</th><th>Action</th></tr></thead><tbody id="userRows"></tbody></table><div id="userEmpty" class="empty hide">No users yet. Add a user above.</div></div>
+      </section>
+      <div class="notice">This page keeps a name and method directory for the dashboard only. Enroll or change fingerprints and cards on the eSSL terminal; these controls do not modify the terminal.</div>
     </section>
-    <footer>Only entry and exit punches are shown. Device polling and biometric templates are excluded. Records expire automatically after 24 hours. Use Refresh to check for new punches.</footer>
+    <footer>Attendance records and user directory entries are stored in KV without an expiry time. The Worker contains no device log deletion command. Keep a separate backup for long-term records.</footer>
   </main>
   <script>
-    const rows = document.getElementById('rows');
-    const empty = document.getElementById('empty');
-    const fmt = value => new Intl.DateTimeFormat(undefined, { dateStyle:'medium', timeStyle:'medium' }).format(new Date(value));
-    async function load() {
-      try {
-        const response = await fetch('/api/recent', { cache:'no-store', credentials:'same-origin' });
-        if (!response.ok) throw new Error('Request failed: ' + response.status);
-        const data = await response.json();
-        document.getElementById('entries').textContent = data.records.filter(x => x.direction === 'Entry').length;
-        document.getElementById('exits').textContent = data.records.filter(x => x.direction === 'Exit').length;
-        rows.replaceChildren();
-        empty.hidden = data.records.length !== 0;
-        for (const record of data.records) {
-          const tr = document.createElement('tr');
-          const id = document.createElement('td'); id.textContent = record.emp_code;
-          const event = document.createElement('td');
-          const badge = document.createElement('span'); badge.className = 'pill ' + record.direction.toLowerCase(); badge.textContent = record.direction;
-          event.appendChild(badge);
-          const time = document.createElement('td'); time.textContent = fmt(record.punched_at);
-          tr.append(id, event, time); rows.appendChild(tr);
-        }
-      } catch (error) {
-        rows.replaceChildren(); empty.hidden = false; empty.textContent = 'Could not load attendance. Sign in again or refresh.';
-      }
+    const allPunches = [];
+    let users = [];
+    let punchCursor = null;
+    let punchComplete = false;
+    let editingPin = null;
+    const byId = id => document.getElementById(id);
+    const safeDate = value => { const date = new Date(value); return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'}).format(date); };
+    const cell = value => { const td = document.createElement('td'); td.textContent = value ?? ''; return td; };
+    async function api(path, options) {
+      const response = await fetch(path, { cache:'no-store', credentials:'same-origin', ...options });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.error || ('Request failed (' + response.status + ')'));
+      return body;
     }
-    document.getElementById('refresh').addEventListener('click', load);
-    load();
+    function showMessage(id, message, error = false) {
+      const node = byId(id); node.textContent = message; node.className = error ? 'error' : 'ok';
+    }
+    function renderPunches() {
+      const query = byId('attendanceSearch').value.trim().toLowerCase();
+      const shown = allPunches.filter(p => !query || [p.emp_code,p.user_name,p.method,p.status].some(value => String(value || '').toLowerCase().includes(query)));
+      const body = byId('punchRows'); body.replaceChildren();
+      for (const punch of shown) {
+        const tr = document.createElement('tr');
+        tr.append(cell(safeDate(punch.punched_at)), cell(punch.user_name || 'Name not added'), cell(punch.emp_code));
+        const status = document.createElement('td'); const badge = document.createElement('span');
+        const statusLabel = punch.status || (punch.state === 0 ? 'Entry' : punch.state === 1 ? 'Exit' : 'Other');
+        const methodLabel = punch.method || (punch.verify === undefined ? 'Unknown' : 'Verification code ' + punch.verify);
+        badge.className = 'pill ' + (punch.state === 0 ? 'entry' : punch.state === 1 ? 'exit' : 'other'); badge.textContent = statusLabel;
+        status.append(badge); tr.append(status, cell(methodLabel)); body.append(tr);
+      }
+      byId('punchEmpty').classList.toggle('hide', shown.length !== 0);
+      byId('punchCount').textContent = allPunches.length;
+      byId('entryCount').textContent = allPunches.filter(p => p.state === 0).length;
+      byId('exitCount').textContent = allPunches.filter(p => p.state === 1).length;
+      byId('attendanceNote').textContent = allPunches.length + ' loaded; use “Load older punches” to fetch the rest.';
+      byId('loadMore').disabled = punchComplete;
+      if (punchComplete) byId('loadMore').textContent = 'All punches loaded';
+    }
+    async function loadPunches(reset = false) {
+      const button = byId('loadMore'); button.disabled = true;
+      if (reset) { allPunches.length = 0; punchCursor = null; punchComplete = false; button.textContent = 'Load older punches'; }
+      try {
+        const query = new URLSearchParams({ limit:'100' }); if (punchCursor) query.set('cursor', punchCursor);
+        const data = await api('/api/attendance?' + query.toString());
+        allPunches.push(...data.records);
+        punchCursor = data.cursor || null; punchComplete = data.complete;
+        renderPunches(); showMessage('attendanceMessage', data.records.length ? 'Loaded ' + data.records.length + ' more.' : 'No more records.');
+      } catch (error) { showMessage('attendanceMessage', error.message, true); button.disabled = false; }
+    }
+    function renderUsers() {
+      const query = byId('userSearch').value.trim().toLowerCase();
+      const shown = users.filter(u => !query || u.pin.toLowerCase().includes(query) || u.name.toLowerCase().includes(query));
+      const body = byId('userRows'); body.replaceChildren();
+      for (const user of shown) {
+        const tr = document.createElement('tr');
+        tr.append(cell(user.pin), cell(user.name), cell(user.methods.join(', ') || 'Not specified'));
+        const action = document.createElement('td'); const button = document.createElement('button'); button.className = 'secondary'; button.textContent = 'Edit';
+        button.addEventListener('click', () => beginEdit(user)); action.append(button); tr.append(action); body.append(tr);
+      }
+      byId('userEmpty').classList.toggle('hide', shown.length !== 0);
+      byId('userCount').textContent = users.length + ' user' + (users.length === 1 ? '' : 's');
+    }
+    async function loadUsers() {
+      try { const data = await api('/api/users'); users = data.users; renderUsers(); }
+      catch (error) { byId('userCount').textContent = error.message; }
+    }
+    function beginEdit(user) {
+      editingPin = user.pin; byId('userPin').value = user.pin; byId('userPin').disabled = true;
+      byId('userName').value = user.name;
+      document.querySelectorAll('input[name="method"]').forEach(input => { input.checked = user.methods.includes(input.value); });
+      byId('formTitle').textContent = 'Edit user'; byId('saveUser').textContent = 'Save changes'; byId('cancelEdit').classList.remove('hide');
+      document.querySelector('[data-tab="users"]').click(); byId('userName').focus();
+    }
+    function resetForm() {
+      editingPin = null; byId('userForm').reset(); byId('userPin').disabled = false;
+      byId('formTitle').textContent = 'Add a user'; byId('saveUser').textContent = 'Save user'; byId('cancelEdit').classList.add('hide');
+    }
+    byId('userForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const user = { pin:byId('userPin').value.trim(), name:byId('userName').value.trim(), methods:[...document.querySelectorAll('input[name="method"]:checked')].map(input => input.value) };
+      try {
+        const data = await api('/api/users', { method:editingPin ? 'PUT' : 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(user) });
+        users = data.users; renderUsers(); resetForm(); showMessage('userMessage', 'User saved.');
+      } catch (error) { showMessage('userMessage', error.message, true); }
+    });
+    byId('cancelEdit').addEventListener('click', resetForm);
+    byId('refresh').addEventListener('click', async () => { await Promise.all([loadPunches(true), loadUsers()]); });
+    byId('loadMore').addEventListener('click', () => loadPunches(false));
+    byId('attendanceSearch').addEventListener('input', renderPunches);
+    byId('userSearch').addEventListener('input', renderUsers);
+    document.querySelectorAll('[data-tab]').forEach(button => button.addEventListener('click', () => {
+      document.querySelectorAll('[data-tab]').forEach(item => item.classList.toggle('active', item === button));
+      byId('attendancePage').classList.toggle('hide', button.dataset.tab !== 'attendance');
+      byId('usersPage').classList.toggle('hide', button.dataset.tab !== 'users');
+    }));
+    Promise.all([loadPunches(true), loadUsers()]);
   </script>
 </body>
 </html>`;
+}
+
+async function handleUserApi(request, env, method) {
+  if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
+  if (method === "GET") return json({ users: await getUsers(env.ATTENDANCE) });
+  if (!sameOriginJson(request, new URL(request.url))) return json({ error: "Request must come from this dashboard." }, 403);
+  if (method !== "POST" && method !== "PUT") return json({ error: "Method not allowed." }, 405);
+
+  let input;
+  try { input = await request.json(); } catch { return json({ error: "Invalid JSON." }, 400); }
+  const pin = String(input.pin || "").trim();
+  const name = String(input.name || "").trim();
+  const methods = Array.isArray(input.methods) ? [...new Set(input.methods.filter(value => USER_METHODS.includes(value)))] : [];
+  if (!pin || pin.length > 64 || /[\u0000-\u001f]/.test(pin)) return json({ error: "Enter a valid PIN or employee ID (1–64 characters)." }, 400);
+  if (!name || name.length > 120) return json({ error: "Enter a name (1–120 characters)." }, 400);
+
+  const key = userKey(pin);
+  const existing = await env.ATTENDANCE.get(key, "json");
+  if (method === "POST" && existing) return json({ error: "That PIN already exists. Use Edit in the Users list." }, 409);
+  if (method === "PUT" && !existing) return json({ error: "That user was not found. Refresh the user list." }, 404);
+  const now = new Date().toISOString();
+  await env.ATTENDANCE.put(key, JSON.stringify({ pin, name, methods, created_at: existing?.created_at || now, updated_at: now }));
+  return json({ users: await getUsers(env.ATTENDANCE) }, method === "POST" ? 201 : 200);
+}
+
+async function handleAttendanceApi(url, env) {
+  if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
+  const limit = Math.max(1, Math.min(PAGE_SIZE, Number.parseInt(url.searchParams.get("limit") || "100", 10) || PAGE_SIZE));
+  const cursor = url.searchParams.get("cursor") || undefined;
+  const page = await env.ATTENDANCE.list({ prefix: "punch:", limit, ...(cursor ? { cursor } : {}) });
+  const records = (await Promise.all(page.keys.map(key => env.ATTENDANCE.get(key.name, "json")))).filter(Boolean);
+  const pins = [...new Set(records.map(record => record.emp_code))];
+  const userValues = await Promise.all(pins.map(pin => env.ATTENDANCE.get(userKey(pin), "json")));
+  const userMap = new Map(pins.map((pin, index) => [pin, userValues[index]]));
+  const enriched = records.map(record => ({ ...record, user_name: userMap.get(record.emp_code)?.name || "" }));
+  return json({ records: enriched, cursor: page.list_complete ? null : page.cursor, complete: page.list_complete });
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.toLowerCase().replace(/\.aspx$/, "");
-    const sn = url.searchParams.get("SN");
+    const serial = url.searchParams.get("SN");
 
-    if (path === "/dashboard" || path === "/api/recent") {
-      if (url.protocol !== "https:") {
-        url.protocol = "https:";
-        return Response.redirect(url.toString(), 301);
-      }
+    if (["/dashboard", "/api/attendance", "/api/users"].includes(path)) {
+      if (url.protocol !== "https:") { url.protocol = "https:"; return Response.redirect(url.toString(), 301); }
       const auth = basicAuth(request, env);
       if (auth.missing) return text("Dashboard password is not configured", 503);
       if (!auth.ok) return unauthorized();
-
-      if (path === "/dashboard") {
-        return new Response(dashboardHtml(), {
-          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
-        });
+      if (path === "/dashboard" && request.method === "GET") {
+        return new Response(dashboardHtml(), { headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"} });
       }
-
-      if (!env.ATTENDANCE) return text("Attendance storage is not configured", 503);
-      const page = await env.ATTENDANCE.list({ prefix: "punch:", limit: LIST_PAGE_SIZE });
-      const values = await Promise.all(page.keys.map((key) => env.ATTENDANCE.get(key.name, "json")));
-      const records = values.filter(Boolean).sort((a, b) => b.punched_at.localeCompare(a.punched_at)).slice(0, DASHBOARD_LIMIT);
-      return json({ records, expires_after_hours: 24 });
+      if (path === "/api/attendance" && request.method === "GET") return handleAttendanceApi(url, env);
+      if (path === "/api/users") return handleUserApi(request, env, request.method);
+      return json({ error: "Method not allowed." }, 405);
     }
 
-    if (path === "/") return text("ADMS receiver online. Open /dashboard to view recent attendance.");
+    if (path === "/") return text("ADMS receiver online. Open /dashboard to view attendance and the test user directory.");
     if (path === "/health") return json({ status: "ONLINE", service: "eSSL ADMS receiver" });
     if (!path.startsWith("/iclock/")) return text("Not Found", 404);
-
-    if (!env.DEVICE_SN || sn !== env.DEVICE_SN) return text("Forbidden", 403);
+    if (!env.DEVICE_SN || serial !== env.DEVICE_SN) return text("Forbidden", 403);
 
     if (path === "/iclock/cdata" && request.method === "GET") {
       return text(
-        "GET OPTION FROM: " + sn +
+        "GET OPTION FROM: " + serial +
         "\nStamp=9999\nOpStamp=9999\nErrorDelay=30\nDelay=10\nTransInterval=1" +
         "\nTransFlag=1111000000\nRealtime=1\nEncrypt=0\n"
       );
@@ -164,59 +396,33 @@ export default {
 
     if (path === "/iclock/cdata" && request.method === "POST") {
       const table = url.searchParams.get("table");
-      // Ignore non-attendance tables without reading them; OPERLOG can contain biometric data.
-      if (table !== "ATTLOG") return text("OK");
+      // Never acknowledge a device POST: the terminal may retain/retry its source data.
+      // Do not read non-ATTLOG bodies (which can contain fingerprint/face templates).
+      if (table !== "ATTLOG") return text("Not acknowledged; terminal data is being preserved.", 503);
       if (!env.ATTENDANCE) {
-        console.log("attendance storage is not configured");
-        return text("Storage not configured", 503);
+        console.log("ATTENDANCE KV binding missing; device upload not acknowledged");
+        return text("Storage not configured; upload not acknowledged.", 503);
       }
 
-      const raw = await request.text();
-      const punches = [];
-      for (const line of raw.trim().split("\n")) {
-        const [pin, time, rawState, rawVerify] = line.trim().split("\t");
-        const state = Number(rawState);
-        if (!pin || !time || (state !== 0 && state !== 1)) continue;
-        const punchedAt = time.replace(" ", "T") + IST;
-        if (!Number.isFinite(Date.parse(punchedAt))) continue;
-        punches.push({
-          emp_code: pin,
-          punched_at: punchedAt,
-          state,
-          verify: Number(rawVerify),
-          direction: state === 0 ? "Entry" : "Exit",
-          received_at: new Date().toISOString(),
-        });
-      }
-
+      const punches = parsePunches(await request.text());
       try {
         for (let i = 0; i < punches.length; i += CHUNK) {
-          const chunk = punches.slice(i, i + CHUNK);
-          if (env.API_URL && env.API_KEY) {
-            const response = await fetch(env.API_URL, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", "x-api-key": env.API_KEY },
-              body: JSON.stringify({ device_sn: sn, punches: chunk.map(({ direction, received_at, ...punch }) => punch) }),
-            });
-            if (!response.ok) {
-              console.log("backend rejected attendance batch:", response.status);
-              return text("Backend error", 502);
-            }
-          }
-          for (const punch of chunk) {
-            const key = await punchKey(sn, punch);
-            await env.ATTENDANCE.put(key, JSON.stringify({ device_sn: sn, ...punch }), { expirationTtl: RECORD_TTL_SECONDS });
+          for (const punch of punches.slice(i, i + CHUNK)) {
+            const key = await punchKey(serial, punch);
+            // No TTL: test punches remain available in the full attendance list.
+            if (!await env.ATTENDANCE.get(key)) await env.ATTENDANCE.put(key, JSON.stringify({ device_sn: serial, ...punch }));
           }
         }
       } catch (error) {
-        console.log("attendance storage/forwarding failed:", String(error));
-        return text("Attendance processing failed", 503);
+        console.log("attendance storage failed; upload not acknowledged:", String(error));
+        return text("Storage failed; upload not acknowledged.", 503);
       }
 
-      if (punches.length) console.log("attendance entries/exits stored:", punches.length);
-      return text("OK");
+      if (punches.length) console.log("attendance punches saved; device upload intentionally not acknowledged:", punches.length);
+      return text("Saved for testing; intentionally not acknowledged so the terminal retains its data.", 503);
     }
 
+    // No commands are queued. In particular, the Worker never sends a log-clear command.
     if (path === "/iclock/getrequest" || path === "/iclock/devicecmd") return text("OK");
     return text("OK");
   },
