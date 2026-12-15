@@ -547,14 +547,19 @@ export default {
       const auth = basicAuth(request, env);
       if (auth.missing) return text("Dashboard password is not configured", 503);
       if (!auth.ok) return unauthorized();
-      if (path === "/dashboard" && request.method === "GET") {
-        return new Response(dashboardHtml(), { headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"} });
+      try {
+        if (path === "/dashboard" && request.method === "GET") {
+          return new Response(dashboardHtml(), { headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"} });
+        }
+        if (path === "/api/attendance" && request.method === "GET") return await handleAttendanceApi(url, env);
+        if (path === "/api/users") return await handleUserApi(request, env, request.method);
+        if (path === "/api/device/users/sync" && request.method === "POST") return await handleDeviceUsersSync(request, env);
+        if (path === "/api/device/attendance/sync" && request.method === "POST") return await handleDeviceAttendanceSync(request, env);
+        return json({ error: "Method not allowed." }, 405);
+      } catch (error) {
+        console.error("API error on " + path + ":", error);
+        return json({ error: error?.message || "Internal server error." }, 500);
       }
-      if (path === "/api/attendance" && request.method === "GET") return handleAttendanceApi(url, env);
-      if (path === "/api/users") return handleUserApi(request, env, request.method);
-      if (path === "/api/device/users/sync" && request.method === "POST") return handleDeviceUsersSync(request, env);
-      if (path === "/api/device/attendance/sync" && request.method === "POST") return handleDeviceAttendanceSync(request, env);
-      return json({ error: "Method not allowed." }, 405);
     }
 
     if (path === "/") return text("ADMS receiver online. Open /dashboard to view attendance and the test user directory.");
