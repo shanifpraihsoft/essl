@@ -274,7 +274,7 @@ function dashboardHtml() {
       <div><h1>eSSL Attendance</h1><div class="sub">Test directory and complete punch list from this Worker</div></div>
       <div class="bar"><button class="secondary" id="refresh">Refresh</button></div>
     </header>
-    <div class="notice"><strong>Device records are being preserved.</strong> The Worker saves punches to KV but does not acknowledge them to the terminal, issue delete commands, or enroll biometrics. The terminal may retry uploads; duplicate punches are stored once.</div>
+    <div class="notice"><strong>Device records are being preserved.</strong> The Worker saves punches to KV and acknowledges uploads with <code>OK</code> so the terminal sends all batches and real-time punches; it never issues a delete or clear-log command. Duplicate punches are stored once.</div>
     <nav class="tabs"><button class="active" data-tab="attendance">Attendance</button><button data-tab="users">Users</button></nav>
     <section id="attendancePage">
       <div class="cards">
@@ -284,7 +284,7 @@ function dashboardHtml() {
       </div>
       <section class="panel">
         <div class="panelhead"><div><h2>Attendance records</h2><div class="muted" id="attendanceNote">Loading records…</div></div>
-          <div class="filters"><input type="search" id="attendanceSearch" placeholder="Filter loaded records by PIN or name"></div>
+          <div class="filters"><button type="button" class="secondary" id="syncAttendance">Sync all attendance from device</button><input type="search" id="attendanceSearch" placeholder="Filter loaded records by PIN or name"></div>
         </div>
         <div class="tablewrap"><table><thead><tr><th>Date and time</th><th>Employee</th><th>PIN</th><th>Event</th><th>Verified by</th></tr></thead><tbody id="punchRows"></tbody></table><div id="punchEmpty" class="empty hide">No punches stored yet.</div></div>
         <div class="actions" style="margin-top:14px"><button id="loadMore" class="secondary">Load older punches</button><span id="attendanceMessage" class="muted"></span></div>
@@ -359,7 +359,7 @@ function dashboardHtml() {
       byId('punchCount').textContent = allPunches.length;
       byId('entryCount').textContent = allPunches.filter(p => p.state === 0).length;
       byId('exitCount').textContent = allPunches.filter(p => p.state === 1).length;
-      byId('attendanceNote').textContent = allPunches.length + ' loaded; new punches refresh automatically about every 30 seconds.';
+      byId('attendanceNote').textContent = allPunches.length + ' loaded; new punches refresh automatically about every 3 seconds.';
       byId('loadMore').disabled = punchComplete;
       if (punchComplete) byId('loadMore').textContent = 'All punches loaded';
     }
@@ -434,6 +434,12 @@ function dashboardHtml() {
         users = data.users; renderUsers(); resetForm(); showMessage('userMessage', 'User saved; command ' + data.command_id + ' is ' + data.sync_status + '.');
       } catch (error) { showMessage('userMessage', error.message, true); }
     });
+    byId('syncAttendance').addEventListener('click', async () => {
+      try {
+        const data = await api('/api/device/attendance/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) });
+        showMessage('attendanceMessage', 'Attendance sync queued (command ' + data.command_id + '). Records will appear as the terminal uploads them.');
+      } catch (error) { showMessage('attendanceMessage', error.message, true); }
+    });
     byId('syncUsers').addEventListener('click', async () => {
       try {
         const data = await api('/api/device/users/sync', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) });
@@ -451,7 +457,7 @@ function dashboardHtml() {
       byId('usersPage').classList.toggle('hide', button.dataset.tab !== 'users');
     }));
     Promise.all([loadPunches(true), loadUsers()]);
-    setInterval(refreshLatestPunches, 30000);
+    setInterval(refreshLatestPunches, 3000);
   </script>
 </body>
 </html>`;
@@ -511,6 +517,13 @@ async function handleDeviceUsersSync(request, env) {
   return json({ command_id: queued.id, sync_status: "queued" }, 202);
 }
 
+async function handleDeviceAttendanceSync(request, env) {
+  if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
+  if (!sameOriginJson(request, new URL(request.url))) return json({ error: "Request must come from this dashboard." }, 403);
+  const queued = await queueCommand(env, "query-attendance", "DATA QUERY ATTLOG");
+  return json({ command_id: queued.id, sync_status: "queued" }, 202);
+}
+
 async function handleAttendanceApi(url, env) {
   if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
   const limit = Math.max(1, Math.min(PAGE_SIZE, Number.parseInt(url.searchParams.get("limit") || "100", 10) || PAGE_SIZE));
@@ -529,7 +542,7 @@ export default {
     const path = url.pathname.toLowerCase().replace(/\.aspx$/, "");
     const serial = url.searchParams.get("SN");
 
-    if (["/dashboard", "/api/attendance", "/api/users", "/api/device/users/sync"].includes(path)) {
+    if (["/dashboard", "/api/attendance", "/api/users", "/api/device/users/sync", "/api/device/attendance/sync"].includes(path)) {
       if (url.protocol !== "https:") { url.protocol = "https:"; return Response.redirect(url.toString(), 301); }
       const auth = basicAuth(request, env);
       if (auth.missing) return text("Dashboard password is not configured", 503);
@@ -540,6 +553,7 @@ export default {
       if (path === "/api/attendance" && request.method === "GET") return handleAttendanceApi(url, env);
       if (path === "/api/users") return handleUserApi(request, env, request.method);
       if (path === "/api/device/users/sync" && request.method === "POST") return handleDeviceUsersSync(request, env);
+      if (path === "/api/device/attendance/sync" && request.method === "POST") return handleDeviceAttendanceSync(request, env);
       return json({ error: "Method not allowed." }, 405);
     }
 
@@ -551,7 +565,7 @@ export default {
     if (path === "/iclock/cdata" && request.method === "GET") {
       return text(
         "GET OPTION FROM: " + serial +
-        "\nStamp=9999\nOpStamp=9999\nErrorDelay=30\nDelay=10\nTransInterval=1" +
+        "\nStamp=0\nOpStamp=9999\nErrorDelay=30\nDelay=5\nTransInterval=1" +
         "\nTransFlag=1111000000\nRealtime=1\nEncrypt=0\n"
       );
     }
@@ -588,8 +602,8 @@ export default {
         return text("Storage failed; upload not acknowledged.", 503);
       }
 
-      if (punches.length) console.log("attendance punches saved; device upload intentionally not acknowledged:", punches.length);
-      return text("Saved for testing; intentionally not acknowledged so the terminal retains its data.", 503);
+      if (punches.length) console.log("attendance punches saved:", punches.length);
+      return text("OK");
     }
 
     if (path === "/iclock/getrequest" && request.method === "GET") {
