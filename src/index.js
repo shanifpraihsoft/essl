@@ -63,6 +63,30 @@ function userKey(pin) {
   return `user:${encodeURIComponent(pin)}`;
 }
 
+const memoryStore = createMemoryStore();
+
+function createMemoryStore() {
+  const data = new Map();
+  return {
+    async get(key, type) {
+      if (!data.has(key)) return null;
+      const value = data.get(key);
+      return type === "json" ? JSON.parse(value) : value;
+    },
+    async put(key, value) {
+      data.set(key, String(value));
+    },
+    async list({ prefix = "", limit = 1000, cursor } = {}) {
+      const matching = [...data.keys()].filter(name => name.startsWith(prefix)).sort();
+      const start = cursor ? Number.parseInt(cursor, 10) || 0 : 0;
+      const end = start + limit;
+      const keys = matching.slice(start, end).map(name => ({ name }));
+      const list_complete = end >= matching.length;
+      return { keys, list_complete, cursor: list_complete ? undefined : String(end) };
+    },
+  };
+}
+
 function commandKey(id) {
   return `command:${String(id).padStart(12, "0")}`;
 }
@@ -144,9 +168,9 @@ async function nextCommandId(kv) {
 }
 
 async function queueCommand(env, action, command, devicePin = "") {
-  const id = await nextCommandId(env.ATTENDANCE);
+  const id = await nextCommandId(memoryStore);
   const item = { id, device_sn: env.DEVICE_SN, action, device_pin: devicePin, command, status: "queued", created_at: new Date().toISOString() };
-  await env.ATTENDANCE.put(commandKey(id), JSON.stringify(item));
+  await memoryStore.put(commandKey(id), JSON.stringify(item));
   return item;
 }
 
@@ -274,7 +298,7 @@ function dashboardHtml() {
       <div><h1>eSSL Attendance</h1><div class="sub">Test directory and complete punch list from this Worker</div></div>
       <div class="bar"><button class="secondary" id="refresh">Refresh</button></div>
     </header>
-    <div class="notice"><strong>Device records are being preserved.</strong> The Worker saves punches to KV and acknowledges uploads with <code>OK</code> so the terminal sends all batches and real-time punches; it never issues a delete or clear-log command. Duplicate punches are stored once.</div>
+    <div class="notice"><strong>Device records are being preserved.</strong> The Worker saves punches in temporary memory and acknowledges uploads with <code>OK</code> so the terminal sends all batches and real-time punches; it never issues a delete or clear-log command. Duplicate punches are stored once.</div>
     <nav class="tabs"><button class="active" data-tab="attendance">Attendance</button><button data-tab="users">Users</button></nav>
     <section id="attendancePage">
       <div class="cards">
@@ -317,7 +341,7 @@ function dashboardHtml() {
       </section>
       <div class="notice">Entry passcodes and card numbers are sent in the ADMS user update command. Your terminal currently connects over HTTP, so those command values travel unencrypted. The terminal must be reachable and polling the Worker to receive a command. Fingerprint templates must be enrolled on the terminal; this page does not create or delete biometric templates.</div>
     </section>
-    <footer>Attendance records and user directory entries are stored in KV without an expiry time. The Worker contains no device log deletion command. Keep a separate backup for long-term records.</footer>
+    <footer>Attendance records and user directory entries are stored in temporary Worker memory (resets when the Worker restarts). The Worker contains no device log deletion command. Keep a separate backup for long-term records.</footer>
   </main>
   <script>
     const allPunches = [];
@@ -464,8 +488,7 @@ function dashboardHtml() {
 }
 
 async function handleUserApi(request, env, method) {
-  if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
-  if (method === "GET") return json({ users: await getUsers(env.ATTENDANCE) });
+  if (method === "GET") return json({ users: await getUsers(memoryStore) });
   if (!sameOriginJson(request, new URL(request.url))) return json({ error: "Request must come from this dashboard." }, 403);
   if (method !== "POST" && method !== "PUT") return json({ error: "Method not allowed." }, 405);
 
@@ -484,10 +507,10 @@ async function handleUserApi(request, env, method) {
   if (cardNumber && (cardNumber.length > 32 || /[\u0000-\u001f]/.test(cardNumber))) return json({ error: "Card number must be 1–32 characters." }, 400);
 
   const key = userKey(devicePin);
-  const existing = await env.ATTENDANCE.get(key, "json");
+  const existing = await memoryStore.get(key, "json");
   if (method === "POST" && existing) return json({ error: "That machine user number already exists. Use Edit in the Users list." }, 409);
   if (method === "PUT" && !existing) return json({ error: "That user was not found. Refresh the user list." }, 404);
-  const duplicateEmployee = (await getUsers(env.ATTENDANCE)).find(user => user.employee_id === employeeId && user.device_pin !== devicePin);
+  const duplicateEmployee = (await getUsers(memoryStore)).find(user => user.employee_id === employeeId && user.device_pin !== devicePin);
   if (duplicateEmployee) return json({ error: "That employee ID is already assigned to another machine user." }, 409);
 
   const fields = [`PIN=${commandField(devicePin)}`, `Name=${commandField(name)}`, "Pri=0"];
@@ -496,7 +519,7 @@ async function handleUserApi(request, env, method) {
   const command = `DATA UPDATE USERINFO ${fields.join("\t")}`;
   const queued = await queueCommand(env, "update-user", command, devicePin);
   const now = new Date().toISOString();
-  await env.ATTENDANCE.put(key, JSON.stringify({
+  await memoryStore.put(key, JSON.stringify({
     employee_id: employeeId,
     device_pin: devicePin,
     name,
@@ -507,30 +530,27 @@ async function handleUserApi(request, env, method) {
     created_at: existing?.created_at || now,
     updated_at: now,
   }));
-  return json({ users: await getUsers(env.ATTENDANCE), command_id: queued.id, sync_status: "queued" }, method === "POST" ? 201 : 200);
+  return json({ users: await getUsers(memoryStore), command_id: queued.id, sync_status: "queued" }, method === "POST" ? 201 : 200);
 }
 
 async function handleDeviceUsersSync(request, env) {
-  if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
   if (!sameOriginJson(request, new URL(request.url))) return json({ error: "Request must come from this dashboard." }, 403);
   const queued = await queueCommand(env, "query-users", "DATA QUERY USERINFO");
   return json({ command_id: queued.id, sync_status: "queued" }, 202);
 }
 
 async function handleDeviceAttendanceSync(request, env) {
-  if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
   if (!sameOriginJson(request, new URL(request.url))) return json({ error: "Request must come from this dashboard." }, 403);
   const queued = await queueCommand(env, "query-attendance", "DATA QUERY ATTLOG");
   return json({ command_id: queued.id, sync_status: "queued" }, 202);
 }
 
-async function handleAttendanceApi(url, env) {
-  if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
+async function handleAttendanceApi(url) {
   const limit = Math.max(1, Math.min(PAGE_SIZE, Number.parseInt(url.searchParams.get("limit") || "100", 10) || PAGE_SIZE));
   const cursor = url.searchParams.get("cursor") || undefined;
-  const page = await env.ATTENDANCE.list({ prefix: "punch:", limit, ...(cursor ? { cursor } : {}) });
+  const page = await memoryStore.list({ prefix: "punch:", limit, ...(cursor ? { cursor } : {}) });
   const records = (await Promise.all(page.keys.map(async key => {
-    const record = await env.ATTENDANCE.get(key.name, "json");
+    const record = await memoryStore.get(key.name, "json");
     return record ? { ...record, record_id: key.name } : null;
   }))).filter(Boolean);
   return json({ records, cursor: page.list_complete ? null : page.cursor, complete: page.list_complete });
@@ -551,7 +571,7 @@ export default {
         if (path === "/dashboard" && request.method === "GET") {
           return new Response(dashboardHtml(), { headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"} });
         }
-        if (path === "/api/attendance" && request.method === "GET") return await handleAttendanceApi(url, env);
+        if (path === "/api/attendance" && request.method === "GET") return await handleAttendanceApi(url);
         if (path === "/api/users") return await handleUserApi(request, env, request.method);
         if (path === "/api/device/users/sync" && request.method === "POST") return await handleDeviceUsersSync(request, env);
         if (path === "/api/device/attendance/sync" && request.method === "POST") return await handleDeviceAttendanceSync(request, env);
@@ -577,20 +597,15 @@ export default {
 
     if (path === "/iclock/cdata" && request.method === "POST") {
       const table = url.searchParams.get("table");
-      // Never acknowledge a device POST: the terminal may retain/retry its source data.
-      if (!env.ATTENDANCE) {
-        console.log("ATTENDANCE KV binding missing; device upload not acknowledged");
-        return text("Storage not configured; upload not acknowledged.", 503);
-      }
 
       if (table === "USERINFO" || table === "OPERLOG") {
-        const imported = await importDeviceUsers(env.ATTENDANCE, parseUserInfo(await request.text()));
-        if (imported) console.log("device user names imported; device upload intentionally not acknowledged:", imported);
-        return text("User info read; intentionally not acknowledged so terminal data is retained.", 503);
+        const imported = await importDeviceUsers(memoryStore, parseUserInfo(await request.text()));
+        if (imported) console.log("device user names imported:", imported);
+        return text("OK");
       }
 
       // Do not read unknown tables; they can contain biometric templates or other records.
-      if (table !== "ATTLOG") return text("Not acknowledged; terminal data is being preserved.", 503);
+      if (table !== "ATTLOG") return text("OK");
 
       const punches = parsePunches(await request.text());
       if (!punches.length) console.log("ATTLOG upload received but no valid attendance rows were parsed");
@@ -598,8 +613,7 @@ export default {
         for (let i = 0; i < punches.length; i += CHUNK) {
           for (const punch of punches.slice(i, i + CHUNK)) {
             const key = await punchKey(serial, punch);
-            // No TTL: test punches remain available in the full attendance list.
-            if (!await env.ATTENDANCE.get(key)) await env.ATTENDANCE.put(key, JSON.stringify({ device_sn: serial, ...punch }));
+            if (!await memoryStore.get(key)) await memoryStore.put(key, JSON.stringify({ device_sn: serial, ...punch }));
           }
         }
       } catch (error) {
@@ -612,30 +626,27 @@ export default {
     }
 
     if (path === "/iclock/getrequest" && request.method === "GET") {
-      if (!env.ATTENDANCE) return text("OK");
-      const pending = await pendingDeviceCommand(env.ATTENDANCE, serial);
+      const pending = await pendingDeviceCommand(memoryStore, serial);
       if (!pending) return text("OK");
       if (pending.item.status === "queued") {
-        await env.ATTENDANCE.put(pending.name, JSON.stringify({ ...pending.item, status: "sent", sent_at: new Date().toISOString() }));
+        await memoryStore.put(pending.name, JSON.stringify({ ...pending.item, status: "sent", sent_at: new Date().toISOString() }));
       }
       return text(`C:${pending.item.id}:${pending.item.command}\n`);
     }
 
     if (path === "/iclock/devicecmd") {
-      if (env.ATTENDANCE) {
-        let fields = url.searchParams;
-        if (request.method === "POST") {
-          const form = new URLSearchParams(await request.text());
-          fields = form;
-        }
-        await recordDeviceCommandResult(
-          env.ATTENDANCE,
-          serial,
-          fields.get("ID") || fields.get("CmdID"),
-          fields.get("Return"),
-          fields.get("CMD") || "",
-        );
+      let fields = url.searchParams;
+      if (request.method === "POST") {
+        const form = new URLSearchParams(await request.text());
+        fields = form;
       }
+      await recordDeviceCommandResult(
+        memoryStore,
+        serial,
+        fields.get("ID") || fields.get("CmdID"),
+        fields.get("Return"),
+        fields.get("CMD") || "",
+      );
       return text("OK");
     }
 
