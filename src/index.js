@@ -64,6 +64,8 @@ function userKey(pin) {
   return `user:${encodeURIComponent(pin)}`;
 }
 
+const relayBuffer = new Map();
+
 function commandKey(id) {
   return `command:${String(id).padStart(12, "0")}`;
 }
@@ -217,7 +219,8 @@ async function recordDeviceCommandResult(kv, serial, id, result, commandName = "
   if (item.status === "applied" || item.status === "failed") return;
   const success = String(result) === "0";
   const finished = { ...item, command: undefined, status: success ? "applied" : "failed", device_result: String(result || "unknown"), completed_at: new Date().toISOString(), command_name: commandName };
-  await kv.put(key, JSON.stringify(finished));
+  await kv.put(key, JSON.stringify(finished)).catch(() => {});
+  relayBuffer.set(`cmdresult:${id}`, finished);
   if (item.device_pin) {
     const userId = userKey(item.device_pin);
     const user = await kv.get(userId, "json");
@@ -532,8 +535,82 @@ async function handleDeviceUsersSync(request, env) {
 async function handleDeviceAttendanceSync(request, env) {
   if (!env.ATTENDANCE) return json({ error: "ATTENDANCE KV binding is missing." }, 503);
   if (!sameOriginJson(request, new URL(request.url))) return json({ error: "Request must come from this dashboard." }, 403);
-  const queued = await queueCommand(env, "query-attendance", "DATA QUERY ATTLOG");
+  const queued = await queueCommand(
+    env,
+    "query-attendance",
+    "DATA QUERY ATTLOG StartTime=2000-01-01 00:00:00\tEndTime=2099-12-31 23:59:59",
+  );
   return json({ command_id: queued.id, sync_status: "queued" }, 202);
+}
+
+async function handleRelayPull(env) {
+  const punches = [];
+  const users = [];
+  const command_results = [];
+  const events = [];
+
+  for (const [key, data] of relayBuffer.entries()) {
+    if (key.startsWith("punch:")) punches.push({ key, data });
+    else if (key.startsWith("user:")) users.push({ key, data });
+    else if (key.startsWith("cmdresult:")) command_results.push({ key, data });
+    else if (key.startsWith("event:")) events.push({ key, data });
+  }
+
+  if (env.ATTENDANCE) {
+    const [punchKeys, userKeys] = await Promise.all([
+      listAllKeys(env.ATTENDANCE, "punch:", 1000),
+      listAllKeys(env.ATTENDANCE, "user:", 1000),
+    ]);
+    const seenPunches = new Set(punches.map(p => p.key));
+    const seenUsers = new Set(users.map(u => u.key));
+    const kvPunches = await Promise.all(punchKeys.filter(k => !seenPunches.has(k)).map(async key => ({ key, data: await env.ATTENDANCE.get(key, "json") })));
+    const kvUsers = await Promise.all(userKeys.filter(k => !seenUsers.has(k)).map(async key => ({ key, data: await env.ATTENDANCE.get(key, "json") })));
+    for (const item of kvPunches) if (item.data) punches.push(item);
+    for (const item of kvUsers) if (item.data) users.push(item);
+  }
+
+  return json({ punches, users, command_results, events });
+}
+
+async function handleRelayAck(request) {
+  let input;
+  try { input = await request.json(); } catch { return json({ error: "Invalid JSON." }, 400); }
+  const keys = Array.isArray(input.keys) ? input.keys : [];
+  let deleted = 0;
+  for (const key of keys) {
+    if (typeof key === "string" && relayBuffer.delete(key)) deleted++;
+  }
+  return json({ deleted });
+}
+
+async function handleRelayCommands(request, env) {
+  let input;
+  try { input = await request.json(); } catch { return json({ error: "Invalid JSON." }, 400); }
+  const list = Array.isArray(input.commands) ? input.commands : [];
+  let accepted = 0;
+  for (const cmd of list) {
+    const id = Number.parseInt(cmd.id, 10);
+    if (!id || !cmd.command) continue;
+    const item = {
+      id,
+      device_sn: cmd.device_sn || env.DEVICE_SN,
+      action: cmd.action || "relay",
+      device_pin: cmd.device_pin || "",
+      command: cmd.command,
+      status: "queued",
+      created_at: cmd.created_at || new Date().toISOString(),
+    };
+    const key = commandKey(id);
+    if (env.ATTENDANCE) {
+      const existing = await env.ATTENDANCE.get(key, "json").catch(() => null);
+      if (!existing) await env.ATTENDANCE.put(key, JSON.stringify(item)).catch(() => {});
+    }
+    if (!relayBuffer.has(key)) {
+      relayBuffer.set(key, item);
+      accepted++;
+    }
+  }
+  return json({ accepted });
 }
 
 async function handleAttendanceApi(url, env) {
@@ -554,7 +631,18 @@ export default {
     const path = url.pathname.toLowerCase().replace(/\.aspx$/, "");
     const serial = url.searchParams.get("SN");
 
-    if (["/dashboard", "/api/attendance", "/api/users", "/api/device/users/sync", "/api/device/attendance/sync"].includes(path)) {
+    if (env.BACKEND_URL) {
+      if (["/dashboard", "/api/attendance", "/api/users", "/api/device/users/sync", "/api/device/attendance/sync", "/api/device/events"].includes(path)) {
+        if (url.protocol !== "https:") { url.protocol = "https:"; return Response.redirect(url.toString(), 301); }
+        const auth = basicAuth(request, env);
+        if (auth.missing) return text("Dashboard password is not configured", 503);
+        if (!auth.ok) return unauthorized();
+      }
+      const target = new URL(url.pathname + url.search, env.BACKEND_URL);
+      return fetch(new Request(target.toString(), request));
+    }
+
+    if (["/dashboard", "/api/attendance", "/api/users", "/api/device/users/sync", "/api/device/attendance/sync", "/api/relay/pull", "/api/relay/ack", "/api/relay/commands"].includes(path)) {
       if (url.protocol !== "https:") { url.protocol = "https:"; return Response.redirect(url.toString(), 301); }
       const auth = basicAuth(request, env);
       if (auth.missing) return text("Dashboard password is not configured", 503);
@@ -567,6 +655,9 @@ export default {
         if (path === "/api/users") return await handleUserApi(request, env, request.method);
         if (path === "/api/device/users/sync" && request.method === "POST") return await handleDeviceUsersSync(request, env);
         if (path === "/api/device/attendance/sync" && request.method === "POST") return await handleDeviceAttendanceSync(request, env);
+        if (path === "/api/relay/pull" && request.method === "GET") return await handleRelayPull(env);
+        if (path === "/api/relay/ack" && request.method === "POST") return await handleRelayAck(request);
+        if (path === "/api/relay/commands" && request.method === "POST") return await handleRelayCommands(request, env);
         return json({ error: "Method not allowed." }, 405);
       } catch (error) {
         console.error("API error on " + path + ":", error);
@@ -582,7 +673,7 @@ export default {
     if (path === "/iclock/cdata" && request.method === "GET") {
       return text(
         "GET OPTION FROM: " + serial +
-        "\nStamp=0\nOpStamp=9999\nErrorDelay=30\nDelay=5\nTransInterval=1" +
+        "\nStamp=0\nOpStamp=0\nErrorDelay=30\nDelay=5\nTransInterval=1" +
         "\nTransFlag=1111000000\nRealtime=1\nEncrypt=0\n"
       );
     }
@@ -591,15 +682,29 @@ export default {
       const table = url.searchParams.get("table");
 
       if (table === "USERINFO" || table === "OPERLOG") {
-        if (!env.ATTENDANCE) return text("Storage not configured; upload not acknowledged.", 503);
-        const imported = await importDeviceUsers(env.ATTENDANCE, parseUserInfo(await request.text()));
-        if (imported) console.log("device user names imported:", imported);
-        return text("User data saved; upload intentionally not acknowledged so the terminal retains its data.", 503);
+        const parsedUsers = parseUserInfo(await request.text());
+        for (const u of parsedUsers) {
+          relayBuffer.set(userKey(u.device_pin), {
+            employee_id: "",
+            device_pin: u.device_pin,
+            name: u.name,
+            methods: u.methods || [],
+            card_present: Boolean(u.card_present),
+            sync_status: "on device",
+          });
+        }
+        relayBuffer.set(`event:${Date.now()}:${crypto.randomUUID()}`, {
+          device_sn: serial, endpoint: "/iclock/cdata", table_name: table, row_count: parsedUsers.length,
+          note: parsedUsers.length ? "Imported users" : "Device log acknowledged", created_at: new Date().toISOString(),
+        });
+        if (env.ATTENDANCE) {
+          await importDeviceUsers(env.ATTENDANCE, parsedUsers).catch(() => {});
+        }
+        return text("OK");
       }
 
       // Do not read unknown tables; they can contain biometric templates or other records.
-      if (table !== "ATTLOG") return text("Not acknowledged so terminal data is retained.", 503);
-      if (!env.ATTENDANCE) return text("Storage not configured; upload not acknowledged.", 503);
+      if (table !== "ATTLOG") return text("OK");
 
       const punches = parsePunches(await request.text());
       if (!punches.length) console.log("ATTLOG upload received but no valid attendance rows were parsed");
@@ -607,45 +712,65 @@ export default {
         for (let i = 0; i < punches.length; i += CHUNK) {
           for (const punch of punches.slice(i, i + CHUNK)) {
             const key = await punchKey(serial, punch);
-            if (recentPunchKeys.has(key)) continue;
-            if (!await env.ATTENDANCE.get(key)) await env.ATTENDANCE.put(key, JSON.stringify({ device_sn: serial, ...punch }));
-            recentPunchKeys.add(key);
+            const record = { device_sn: serial, ...punch };
+            relayBuffer.set(key, record);
+            if (env.ATTENDANCE && !recentPunchKeys.has(key)) {
+              if (!await env.ATTENDANCE.get(key)) await env.ATTENDANCE.put(key, JSON.stringify(record)).catch(() => {});
+              recentPunchKeys.add(key);
+            }
           }
         }
         if (recentPunchKeys.size > 10000) recentPunchKeys.clear();
+        relayBuffer.set(`event:${Date.now()}:${crypto.randomUUID()}`, {
+          device_sn: serial, endpoint: "/iclock/cdata", table_name: "ATTLOG", row_count: punches.length,
+          note: `Received ${punches.length} punches`, created_at: new Date().toISOString(),
+        });
       } catch (error) {
-        console.log("attendance storage failed; upload not acknowledged:", String(error));
-        return text("Storage failed; upload not acknowledged.", 503);
+        console.log("attendance storage warning:", String(error));
       }
 
       if (punches.length) console.log("attendance punches saved:", punches.length);
-      return text("Saved; intentionally not acknowledged so the terminal retains its data.", 503);
+      return text("OK");
     }
 
     if (path === "/iclock/getrequest" && request.method === "GET") {
+      for (const [key, item] of relayBuffer.entries()) {
+        if (key.startsWith("command:") && item && item.device_sn === serial && ["queued", "sent"].includes(item.status) && item.command) {
+          if (item.status === "queued") relayBuffer.set(key, { ...item, status: "sent", sent_at: new Date().toISOString() });
+          return text(`C:${item.id}:${item.command}\n`);
+        }
+      }
       if (!env.ATTENDANCE) return text("OK");
       const pending = await pendingDeviceCommand(env.ATTENDANCE, serial);
       if (!pending) return text("OK");
       if (pending.item.status === "queued") {
-        await env.ATTENDANCE.put(pending.name, JSON.stringify({ ...pending.item, status: "sent", sent_at: new Date().toISOString() }));
+        await env.ATTENDANCE.put(pending.name, JSON.stringify({ ...pending.item, status: "sent", sent_at: new Date().toISOString() })).catch(() => {});
       }
       return text(`C:${pending.item.id}:${pending.item.command}\n`);
     }
 
     if (path === "/iclock/devicecmd") {
-      if (!env.ATTENDANCE) return text("OK");
       let fields = url.searchParams;
       if (request.method === "POST") {
         const form = new URLSearchParams(await request.text());
         fields = form;
       }
-      await recordDeviceCommandResult(
-        env.ATTENDANCE,
-        serial,
-        fields.get("ID") || fields.get("CmdID"),
-        fields.get("Return"),
-        fields.get("CMD") || "",
-      );
+      const cmdId = fields.get("ID") || fields.get("CmdID");
+      const cmdResult = fields.get("Return");
+      const cmdName = fields.get("CMD") || "";
+      if (cmdId) {
+        const relayKey = commandKey(cmdId);
+        const relayItem = relayBuffer.get(relayKey);
+        if (relayItem && relayItem.device_sn === serial) {
+          const success = String(cmdResult) === "0";
+          const finished = { ...relayItem, command: undefined, status: success ? "applied" : "failed", device_result: String(cmdResult || "unknown"), completed_at: new Date().toISOString(), command_name: cmdName };
+          relayBuffer.delete(relayKey);
+          relayBuffer.set(`cmdresult:${cmdId}`, finished);
+        }
+      }
+      if (env.ATTENDANCE) {
+        await recordDeviceCommandResult(env.ATTENDANCE, serial, cmdId, cmdResult, cmdName).catch(() => {});
+      }
       return text("OK");
     }
 
