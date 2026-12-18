@@ -8,6 +8,7 @@ const PAGE_SIZE = 100;
 const USER_LIST_LIMIT = 10000;
 const CHUNK = 250;
 const recentPunchKeys = new Set();
+let commandIndexRetryAt = 0;
 
 const STATUS_NAMES = {
   0: "Entry",
@@ -150,7 +151,31 @@ async function queueCommand(env, action, command, devicePin = "") {
   const id = await nextCommandId(env.ATTENDANCE);
   const item = { id, device_sn: env.DEVICE_SN, action, device_pin: devicePin, command, status: "queued", created_at: new Date().toISOString() };
   await env.ATTENDANCE.put(commandKey(id), JSON.stringify(item));
+  await enqueueCommandPointer(env.ATTENDANCE, item);
   return item;
+}
+
+// Keep command polling on direct KV gets. Listing every command on each device
+// poll quickly exhausts the Free plan's daily KV list quota.
+async function enqueueCommandPointer(kv, item) {
+  const headKey = "meta:command-head";
+  const tailKey = "meta:command-tail";
+  const tailId = await kv.get(tailKey);
+  if (!tailId) {
+    await kv.put(headKey, String(item.id));
+    await kv.put(tailKey, String(item.id));
+    return;
+  }
+  const tailName = commandKey(tailId);
+  const tail = await kv.get(tailName, "json");
+  if (tail && !tail.next_command_id) {
+    await kv.put(tailName, JSON.stringify({ ...tail, next_command_id: item.id }));
+    await kv.put(tailKey, String(item.id));
+  } else {
+    // Recover a stale pointer without scanning the namespace.
+    await kv.put(headKey, String(item.id));
+    await kv.put(tailKey, String(item.id));
+  }
 }
 
 function commandField(value) {
@@ -203,10 +228,37 @@ async function importDeviceUsers(kv, deviceUsers) {
 }
 
 async function pendingDeviceCommand(kv, serial) {
-  const names = await listAllKeys(kv, "command:", 10000);
-  for (const name of names) {
+  let headId = await kv.get("meta:command-head");
+  if (!headId && await kv.get("meta:command-index-ready") !== "1" && Date.now() >= commandIndexRetryAt) {
+    // One-time migration for commands queued before the direct-pointer index
+    // existed. This is never part of the normal per-poll path.
+    commandIndexRetryAt = Date.now() + 60 * 60 * 1000;
+    const names = await listAllKeys(kv, "command:", 1000);
+    const queued = (await Promise.all(names.map(async (name) => ({ name, item: await kv.get(name, "json") }))))
+      .filter(({ item }) => item && item.device_sn === serial && ["queued", "sent"].includes(item.status) && item.command)
+      .sort((a, b) => Number(a.item.id) - Number(b.item.id));
+    for (let i = 0; i < queued.length; i++) {
+      const nextId = queued[i + 1]?.item.id;
+      if (nextId) await kv.put(queued[i].name, JSON.stringify({ ...queued[i].item, next_command_id: nextId }));
+    }
+    if (queued.length) {
+      headId = String(queued[0].item.id);
+      await kv.put("meta:command-head", headId);
+      await kv.put("meta:command-tail", String(queued[queued.length - 1].item.id));
+    }
+    await kv.put("meta:command-index-ready", "1");
+  }
+  for (let step = 0; headId && step < 100; step++) {
+    const name = commandKey(headId);
     const item = await kv.get(name, "json");
-    if (item && item.device_sn === serial && ["queued", "sent"].includes(item.status) && item.command) return { name, item };
+    if (!item) return null;
+    if (item.device_sn === serial && ["queued", "sent"].includes(item.status) && item.command) return { name, item };
+    headId = item.next_command_id ? String(item.next_command_id) : "";
+    if (headId) await kv.put("meta:command-head", headId);
+    else {
+      await kv.put("meta:command-head", "");
+      await kv.put("meta:command-tail", "");
+    }
   }
   return null;
 }
@@ -374,7 +426,7 @@ function dashboardHtml() {
       byId('punchCount').textContent = allPunches.length;
       byId('entryCount').textContent = allPunches.filter(p => p.state === 0).length;
       byId('exitCount').textContent = allPunches.filter(p => p.state === 1).length;
-      byId('attendanceNote').textContent = allPunches.length + ' loaded; new punches refresh automatically about every 30 seconds.';
+      byId('attendanceNote').textContent = allPunches.length + ' loaded; new punches refresh automatically about every 5 minutes.';
       byId('loadMore').disabled = punchComplete;
       if (punchComplete) byId('loadMore').textContent = 'All punches loaded';
     }
@@ -472,7 +524,9 @@ function dashboardHtml() {
       byId('usersPage').classList.toggle('hide', button.dataset.tab !== 'users');
     }));
     Promise.all([loadPunches(true), loadUsers()]);
-    setInterval(refreshLatestPunches, 30000);
+    // KV list operations are capped at 1,000/day on Workers Free. Avoid a full
+    // namespace scan every 30 seconds; the local relay handles live delivery.
+    setInterval(refreshLatestPunches, 5 * 60 * 1000);
   </script>
 </body>
 </html>`;
@@ -543,7 +597,7 @@ async function handleDeviceAttendanceSync(request, env) {
   return json({ command_id: queued.id, sync_status: "queued" }, 202);
 }
 
-async function handleRelayPull(env) {
+async function handleRelayPull(env, request) {
   const punches = [];
   const users = [];
   const command_results = [];
@@ -556,7 +610,10 @@ async function handleRelayPull(env) {
     else if (key.startsWith("event:")) events.push({ key, data });
   }
 
-  if (env.ATTENDANCE) {
+  // A full recovery scan is opt-in and infrequent. Normal relay polling uses
+  // only the isolate's unacknowledged event buffer and performs no KV list().
+  const url = new URL(request.url);
+  if (env.ATTENDANCE && url.searchParams.get("history") === "1") {
     const [punchKeys, userKeys] = await Promise.all([
       listAllKeys(env.ATTENDANCE, "punch:", 1000),
       listAllKeys(env.ATTENDANCE, "user:", 1000),
@@ -603,7 +660,10 @@ async function handleRelayCommands(request, env) {
     const key = commandKey(id);
     if (env.ATTENDANCE) {
       const existing = await env.ATTENDANCE.get(key, "json").catch(() => null);
-      if (!existing) await env.ATTENDANCE.put(key, JSON.stringify(item)).catch(() => {});
+      if (!existing) {
+        await env.ATTENDANCE.put(key, JSON.stringify(item)).catch(() => {});
+        await enqueueCommandPointer(env.ATTENDANCE, item).catch(() => {});
+      }
     }
     if (!relayBuffer.has(key)) {
       relayBuffer.set(key, item);
@@ -655,7 +715,7 @@ export default {
         if (path === "/api/users") return await handleUserApi(request, env, request.method);
         if (path === "/api/device/users/sync" && request.method === "POST") return await handleDeviceUsersSync(request, env);
         if (path === "/api/device/attendance/sync" && request.method === "POST") return await handleDeviceAttendanceSync(request, env);
-        if (path === "/api/relay/pull" && request.method === "GET") return await handleRelayPull(env);
+        if (path === "/api/relay/pull" && request.method === "GET") return await handleRelayPull(env, request);
         if (path === "/api/relay/ack" && request.method === "POST") return await handleRelayAck(request);
         if (path === "/api/relay/commands" && request.method === "POST") return await handleRelayCommands(request, env);
         return json({ error: "Method not allowed." }, 405);
@@ -741,7 +801,13 @@ export default {
         }
       }
       if (!env.ATTENDANCE) return text("OK");
-      const pending = await pendingDeviceCommand(env.ATTENDANCE, serial);
+      let pending;
+      try {
+        pending = await pendingDeviceCommand(env.ATTENDANCE, serial);
+      } catch (error) {
+        console.log("command lookup failed:", String(error));
+        return text("OK");
+      }
       if (!pending) return text("OK");
       if (pending.item.status === "queued") {
         await env.ATTENDANCE.put(pending.name, JSON.stringify({ ...pending.item, status: "sent", sent_at: new Date().toISOString() })).catch(() => {});

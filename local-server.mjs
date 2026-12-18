@@ -753,13 +753,19 @@ const server = http.createServer(async (req, res) => {
 });
 
 let syncingWorker = false;
+let nextHistorySyncAt = 0;
 async function syncWithWorker() {
   if (!WORKER_URL || syncingWorker) return;
   syncingWorker = true;
   const auth = "Basic " + Buffer.from(`${WORKER_USER}:${WORKER_PASSWORD}`).toString("base64");
   const headers = { Authorization: auth, "Content-Type": "application/json" };
   try {
-    const pullRes = await fetch(`${WORKER_URL}/api/relay/pull`, { headers });
+    // Recover persisted records occasionally; normal 3-second syncs only fetch
+    // newly buffered events and must not scan KV on every poll.
+    const doHistorySync = Date.now() >= nextHistorySyncAt;
+    if (doHistorySync) nextHistorySyncAt = Date.now() + 6 * 60 * 60 * 1000;
+    const pullUrl = `${WORKER_URL}/api/relay/pull${doHistorySync ? "?history=1" : ""}`;
+    const pullRes = await fetch(pullUrl, { headers });
     if (!pullRes.ok) {
       workerSyncState = { enabled: true, last_sync: new Date().toISOString(), status: `error (${pullRes.status})`, last_error: `HTTP ${pullRes.status}` };
       return;
